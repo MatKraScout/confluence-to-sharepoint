@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
-confluence2sharepoint.py - Migriert einen Confluence-Seitenbaum nach SharePoint Online.
+confluence2sharepoint.py - Migriert einen ganzen Confluence-Bereich (Space) oder
+einen Seitenbaum nach SharePoint Online.
 
 Ablauf:
-  1. Ab einer Einstiegsseite (URL oder ID) wird der komplette Unterseitenbaum
-     per Confluence-REST-API gelesen. Ein manueller HTML-Export ist NICHT noetig.
+  1. Per Confluence-REST-API werden gelesen: entweder alle Seiten und Blogbeitraege
+     eines Bereichs (--space) oder der Unterseitenbaum ab einer Einstiegsseite
+     (--entry). Ein manueller HTML-Export ist NICHT noetig. Hat der Bereich mehrere
+     oberste Seiten oder Blogbeitraege, entsteht zusaetzlich eine Uebersichtsseite.
   2. Jede Seite wird lokal gesichert (Original-HTML, Anhaenge, offline lesbare
      index.html) im Ordner --out.
   3. Anhaenge/Bilder werden in eine SharePoint-Dokumentbibliothek hochgeladen.
@@ -123,6 +126,49 @@ class Confluence:
 
     def attachments(self, pid):
         return list(self.paged(f"/rest/api/content/{pid}/child/attachment"))
+
+    # --- ganzer Bereich (Space) ---
+    def space_key(self, ref):
+        """Space-Schluessel aus Schluessel, Space-URL, Seiten-URL oder Seiten-ID ermitteln."""
+        ref = ref.strip()
+        for pat in (r"[?&](?:spaceKey|key)=([^&#]+)", r"/spaces/([^/?#]+)", r"/display/([^/?#]+)"):
+            m = re.search(pat, ref)
+            if m and m.group(1) != "viewspace.action":
+                return unquote(m.group(1))
+        if ref.isdigit():  # Seiten-ID -> Bereich dieser Seite
+            return self.get_json(f"/rest/api/content/{ref}", expand="space")["space"]["key"]
+        if re.fullmatch(r"~?[A-Za-z0-9_.-]+", ref):
+            return ref
+        sys.exit(f"Konnte keinen Space-Schluessel aus '{ref}' ermitteln. Bitte den Schluessel angeben, z.B. TEAM.")
+
+    def space(self, key):
+        return self.get_json(f"/rest/api/space/{quote(key)}", expand="homepage,description.plain")
+
+    def space_content(self, key, kind, root_only=False):
+        """Seiten ('page') oder Blogbeitraege ('blogpost') eines Bereichs, optional nur oberste Ebene."""
+        params = {"depth": "root"} if root_only else {}
+        try:
+            return list(self.paged(f"/rest/api/space/{quote(key)}/content/{kind}", **params))
+        except RuntimeError as e:
+            if not self.host.endswith(".atlassian.net"):
+                raise
+            # Confluence Cloud: Ausweichen auf REST API v2, falls der v1-Endpunkt abgeschaltet ist
+            print(f"     Hinweis: v1-Endpunkt nicht verfuegbar ({str(e)[:80]}), nutze API v2", file=sys.stderr)
+            space_id = self.get_json("/api/v2/spaces", keys=key)["results"][0]["id"]
+            path = f"/api/v2/spaces/{space_id}/{'pages' if kind == 'page' else 'blogposts'}"
+            return list(self._paged_v2(path, **({"depth": "root"} if root_only else {})))
+
+    def _paged_v2(self, path, **params):
+        params.setdefault("limit", 100)
+        u = urlparse(self.base)
+        url = self.base + path
+        while url:
+            data = http(self.s, "GET", url, params=params or None).json()
+            yield from data.get("results", [])
+            nxt = data.get("_links", {}).get("next")
+            # v2 liefert 'next' relativ zur Domain (/wiki/api/v2/...)
+            url = (f"{u.scheme}://{u.netloc}{nxt}" if nxt.startswith("/wiki/") else self.base + nxt) if nxt else None
+            params = {}
 
     def download(self, att, target: Path):
         r = http(self.s, "GET", self.url(att["_links"]["download"]), stream=True)
@@ -251,6 +297,7 @@ BODY_FORMATS = ["export_view", "view", "storage"]
 ATT_RE = re.compile(r"/download/(?:attachments|thumbnails)/(\d+)/([^/?#]+)")
 PAGE_RE = re.compile(r"/pages/(\d+)")
 DISPLAY_RE = re.compile(r"/display/[^/]+/([^/?#]+)")
+SPACE_HOME_RE = re.compile(r"/(?:spaces|display)/([^/?#]+)/?(?:overview)?$")
 
 
 class Converter:
@@ -258,6 +305,7 @@ class Converter:
         self.base, self.host = conf.base, conf.host
         self.id2url, self.title2url, self.att2url = id2url, title2url, att2url
         self.keep_images = keep_images  # True nur fuer den lokalen Offline-Export
+        self.space_home = {}            # Space-Schluessel -> URL der Startseite (fuer Links auf den Bereich)
 
     def target_for(self, href):
         if href.startswith("#"):
@@ -278,6 +326,9 @@ class Converter:
             title = unquote(m.group(1).replace("+", " "))
             if title in self.title2url:
                 return self.title2url[title]
+        m = SPACE_HOME_RE.search(u.path)
+        if m and unquote(m.group(1)) in self.space_home:
+            return self.space_home[unquote(m.group(1))]
         return absu  # Seite liegt ausserhalb des migrierten Baums -> bleibt Link nach Confluence
 
     def convert(self, html):
@@ -353,6 +404,10 @@ def frame(node, body, byid, id2url, att_links):
     if kids:
         parts.append("<h2>Unterseiten</h2><ul>" + "".join(
             f'<li><a href="{escape(id2url[k["id"]])}">{escape(k["title"])}</a></li>' for k in kids) + "</ul>")
+    blogs = [byid[c] for c in node.get("blogs", []) if c in byid]
+    if blogs:
+        parts.append("<h2>Blogbeiträge</h2><ul>" + "".join(
+            f'<li><a href="{escape(id2url[k["id"]])}">{escape(k["title"])}</a></li>' for k in blogs) + "</ul>")
     if att_links:
         parts.append("<h2>Anhänge</h2><ul>" + "".join(
             f'<li><a href="{escape(url)}">{escape(name)}</a></li>' for name, url in att_links) + "</ul>")
@@ -367,14 +422,20 @@ def build_parser():
     ap = argparse.ArgumentParser(
         description="Confluence-Seitenbaum nach SharePoint Online migrieren. "
                     "Ohne Argumente (oder mit --gui) startet die Eingabemaske.")
-    ap.add_argument("--entry", required=True, help="URL oder Seiten-ID der Confluence-Einstiegsseite")
+    scope = ap.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--space", help="Ganzen Bereich migrieren: Space-Schluessel (z.B. TEAM) oder eine URL "
+                                       "aus dem Bereich")
+    scope.add_argument("--entry", help="Nur einen Seitenbaum migrieren: URL oder Seiten-ID der Einstiegsseite")
     ap.add_argument("--confluence-url", required=True,
                     help="Basis-URL, z.B. https://firma.atlassian.net/wiki oder https://confluence.firma.de")
     ap.add_argument("--confluence-user", help="Nur Confluence Cloud: Ihre E-Mail-Adresse")
     ap.add_argument("--body-format", default="export_view", choices=BODY_FORMATS,
                     help="Welche Darstellung von Confluence geholt wird (Standard: export_view)")
     ap.add_argument("--max-depth", type=int, default=-1,
-                    help="Ebenen unter der Einstiegsseite (0 = nur Einstiegsseite, -1 = alle)")
+                    help="Ebenen unter der Einstiegsseite bzw. unter jeder obersten Seite des Bereichs "
+                         "(0 = nur diese Seite(n), -1 = alle)")
+    ap.add_argument("--no-blogposts", dest="include_blogposts", action="store_false",
+                    help="Bei --space die Blogbeitraege nicht mitnehmen")
     ap.add_argument("--out", default="export", help="Lokaler Ordner fuer Sicherung und Statusdatei")
     ap.add_argument("--export-only", action="store_true", help="Nur lokal sichern, nichts nach SharePoint")
     ap.add_argument("--sharepoint-site", help="z.B. https://firma.sharepoint.com/sites/Wiki")
@@ -407,51 +468,121 @@ def run(args):
                  "(oder --export-only fuer einen reinen Testlauf).")
 
     conf = Confluence(args.confluence_url, args.confluence_user, token, args.body_format)
-    root_id = conf.resolve_page_id(args.entry)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    # 1. Seitenbaum lesen ---------------------------------------------------
-    print("1/4  Lese Seitenbaum aus Confluence ...")
-    nodes = []
+    # 1. Seiten lesen -----------------------------------------------------
+    print("1/4  Lese Seiten aus Confluence ...")
+    nodes, seen, errors = [], set(), []
 
-    def walk(pid, parent, depth):
+    def add_node(pid, parent, depth, kind="page"):
         page = conf.page(pid)
-        node = {"id": pid, "title": page["title"], "parent": parent, "depth": depth,
+        node = {"id": pid, "title": page["title"], "parent": parent, "depth": depth, "kind": kind,
                 "html": page["body"][args.body_format]["value"],
                 "webui": conf.url(page["_links"]["webui"]), "children": []}
         node["slug"] = f"{slugify(node['title'])}-{pid}"
         node["name"] = node["slug"] + ".aspx"
         nodes.append(node)
-        print("     " + "  " * depth + "- " + node["title"])
+        print("     " + "  " * depth + ("- [Blog] " if kind == "blog" else "- ") + node["title"])
+        return node
+
+    def walk(pid, parent, depth):
+        if pid in seen:
+            return
+        seen.add(pid)
+        try:
+            node = add_node(pid, parent, depth)
+        except RuntimeError as e:  # z.B. eingeschraenkte Seite: protokollieren und weitermachen
+            errors.append(f"Seite {pid} nicht lesbar: {e}")
+            print(f"     FEHLER Seite {pid}: {e}", file=sys.stderr)
+            return
         if args.max_depth < 0 or depth < args.max_depth:
             for child in conf.children(pid):
                 node["children"].append(child["id"])
                 walk(child["id"], pid, depth + 1)
 
-    walk(root_id, None, 0)
+    space_home = {}
+    if getattr(args, "space", None):
+        key = conf.space_key(args.space)
+        space = conf.space(key)
+        roots = [p["id"] for p in conf.space_content(key, "page", root_only=True)]
+        home = str((space.get("homepage") or {}).get("id", ""))
+        if home in roots:  # Startseite des Bereichs zuerst
+            roots.remove(home)
+            roots.insert(0, home)
+        blogs = ([b["id"] for b in conf.space_content(key, "blogpost")]
+                 if getattr(args, "include_blogposts", True) else [])
+        print(f"     Bereich '{space['name']}' ({key}): {len(roots)} Seite(n) auf oberster Ebene, "
+              f"{len(blogs)} Blogbeitrag/-beitraege")
+        if not roots and not blogs:
+            sys.exit(f"Im Bereich {key} wurden keine Seiten gefunden (Berechtigungen pruefen).")
+        overview = None
+        if len(roots) > 1 or blogs:
+            # Mehrere oberste Seiten oder Blogs: eine Uebersichtsseite fuer den Bereich erzeugen
+            desc = ((space.get("description") or {}).get("plain") or {}).get("value", "")
+            overview = {"id": f"space-{key}", "title": space["name"], "parent": None, "depth": 0,
+                        "kind": "overview", "synthetic": True, "children": roots, "blogs": blogs,
+                        "html": (f"<p>{escape(desc)}</p>" if desc else "")
+                                + f"<p>Übersicht des Confluence-Bereichs {escape(space['name'])} ({escape(key)}).</p>",
+                        "webui": conf.url(space["_links"]["webui"])}
+            overview["slug"] = f"{slugify(space['name'])}-{slugify(key)}-uebersicht"
+            overview["name"] = overview["slug"] + ".aspx"
+            nodes.append(overview)
+            print(f"     [Uebersicht] {space['name']}")
+        for r in roots:
+            walk(r, overview["id"] if overview else None, 0)
+        for b in blogs:
+            if b not in seen:
+                seen.add(b)
+                try:
+                    add_node(b, overview["id"], 0, kind="blog")
+                except RuntimeError as e:
+                    errors.append(f"Blogbeitrag {b} nicht lesbar: {e}")
+                    print(f"     FEHLER Blogbeitrag {b}: {e}", file=sys.stderr)
+        if overview:  # nicht lesbare Seiten aus der Uebersicht entfernen
+            overview["children"] = [r for r in roots if any(n["id"] == r for n in nodes)]
+        space_home[key] = nodes[0]["id"] if nodes else None
+    else:
+        walk(conf.resolve_page_id(args.entry), None, 0)
+    if not nodes:
+        sys.exit("Keine Seite konnte gelesen werden.")
     byid = {n["id"]: n for n in nodes}
+    root_id = nodes[0]["id"]
     print(f"     {len(nodes)} Seite(n) gefunden.")
 
     # 2. Lokal sichern ------------------------------------------------------
     print("2/4  Sichere Seiten und Anhaenge lokal ...")
-    for n in nodes:
+    for i, n in enumerate(nodes, 1):
         d = out / n["slug"]
         (d / "attachments").mkdir(parents=True, exist_ok=True)
         (d / "original.html").write_text(n["html"], encoding="utf-8")
         n["dir"], n["atts"] = d, []
-        for att in conf.attachments(n["id"]):
+        if n.get("synthetic"):
+            continue
+        try:
+            atts = conf.attachments(n["id"])
+        except RuntimeError as e:
+            errors.append(f"Anhaenge von '{n['title']}' nicht lesbar: {e}")
+            continue
+        for att in atts:
             target = d / "attachments" / safe_filename(att["title"])
-            conf.download(att, target)
-            n["atts"].append((att["title"], target))
+            size = (att.get("extensions") or {}).get("fileSize")
+            try:
+                if not (target.exists() and size is not None and target.stat().st_size == size):
+                    conf.download(att, target)  # bei erneutem Lauf nur fehlende Dateien laden
+                n["atts"].append((att["title"], target))
+            except Exception as e:
+                errors.append(f"Anhang '{att['title']}' von '{n['title']}': {e}")
+                print(f"     FEHLER Anhang {att['title']}: {e}", file=sys.stderr)
         if n["atts"]:
-            print(f"     {n['title']}: {len(n['atts'])} Anhang/Anhaenge")
+            print(f"     [{i}/{len(nodes)}] {n['title']}: {len(n['atts'])} Anhang/Anhaenge")
 
     # Offline lesbare Kopie (index.html) mit relativen Links
     local_id2url = {n["id"]: f"../{n['slug']}/index.html" for n in nodes}
     local_att2url = {(n["id"], orig): f"../{n['slug']}/attachments/{p.name}" for n in nodes for orig, p in n["atts"]}
     local_conv = Converter(conf, local_id2url, {n["title"]: local_id2url[n["id"]] for n in nodes},
                            local_att2url, keep_images=True)
+    local_conv.space_home = {k: local_id2url[v] for k, v in space_home.items()}
     for n in nodes:
         body = frame(n, local_conv.convert(n["html"]), byid, local_id2url,
                      [(o, local_att2url[(n["id"], o)]) for o, _ in n["atts"]])
@@ -462,6 +593,10 @@ def run(args):
 
     if args.export_only:
         write_mapping(out, nodes, byid, {})
+        if errors:
+            (out / "errors.txt").write_text("\n".join(errors), encoding="utf-8")
+            print(f"\n{len(errors)} Fehler (Details in {out / 'errors.txt'}).")
+            sys.exit(1)
         print("Fertig (nur Export).")
         return
 
@@ -475,7 +610,7 @@ def run(args):
         state_file.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print("3/4  Lade Anhaenge nach SharePoint hoch ...")
-    att2url, errors = {}, []
+    att2url = {}
     for n in nodes:
         for orig, local in n["atts"]:
             key = f"{n['id']}/{orig}"
@@ -492,10 +627,11 @@ def run(args):
     print("4/4  Lege SharePoint-Seiten an ...")
     id2url = {n["id"]: sp.page_url(n["name"]) for n in nodes}
     conv = Converter(conf, id2url, {n["title"]: id2url[n["id"]] for n in nodes}, att2url)
-    for n in nodes:
+    conv.space_home = {k: id2url[v] for k, v in space_home.items()}
+    for i, n in enumerate(nodes, 1):
         if n["id"] in state["pages"]:
             if not args.force:
-                print(f"     uebersprungen (schon migriert): {n['title']}")
+                print(f"     [{i}/{len(nodes)}] uebersprungen (schon migriert): {n['title']}")
                 continue
             try:
                 sp.delete_page(state["pages"][n["id"]]["page_id"])
@@ -509,7 +645,7 @@ def run(args):
             page_id = sp.create_page(n["name"], n["title"], html, publish=not args.draft)
             state["pages"][n["id"]] = {"page_id": page_id, "url": id2url[n["id"]], "title": n["title"]}
             save_state()
-            print(f"     OK  {n['title']}  ->  {id2url[n['id']]}")
+            print(f"     [{i}/{len(nodes)}] OK  {n['title']}  ->  {id2url[n['id']]}")
         except Exception as e:
             errors.append(f"Seite '{n['title']}' ({n['id']}): {e}")
             print(f"     FEHLER {n['title']}: {e}", file=sys.stderr)
@@ -519,7 +655,7 @@ def run(args):
         print(f"\n{len(errors)} Fehler (Details in {out / 'errors.txt'}). Erneuter Aufruf setzt fort.")
         (out / "errors.txt").write_text("\n".join(errors), encoding="utf-8")
         sys.exit(1)
-    print(f"\nFertig. Einstiegsseite: {id2url[root_id]}")
+    print(f"\nFertig. Einstiegsseite in SharePoint: {id2url[root_id]}")
 
 
 def write_mapping(out, nodes, byid, pages):
@@ -574,24 +710,33 @@ def gui():
     src.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
     src.columnconfigure(1, weight=1)
     field(src, 0, "Confluence base URL", "confluence_url", hint="…atlassian.net/wiki or https://confluence.company.com")
-    field(src, 1, "Entry page (URL or ID)", "entry")
-    field(src, 2, "User email", "confluence_user", hint="Cloud only; leave empty for Server/DC")
-    field(src, 3, "API token / PAT", "confluence_token", os.environ.get("CONFLUENCE_TOKEN", ""), secret=True)
+    ttk.Label(src, text="Migrate").grid(row=1, column=0, sticky="w", padx=6, pady=2)
+    mode = tk.StringVar(value=saved.get("mode", "space"))
+    modes = ttk.Frame(src)
+    modes.grid(row=1, column=1, columnspan=2, sticky="w", padx=2, pady=2)
+    src_label = ttk.Label(src)
+    src_label.grid(row=2, column=0, sticky="w", padx=6, pady=2)
+    v["entry"] = tk.StringVar(value=saved.get("entry", ""))
+    ttk.Entry(src, textvariable=v["entry"], width=45).grid(row=2, column=1, sticky="ew", padx=6, pady=2)
+    src_hint = ttk.Label(src, foreground="gray")
+    src_hint.grid(row=2, column=2, sticky="w", padx=6)
+    field(src, 3, "User email", "confluence_user", hint="Cloud only; leave empty for Server/DC")
+    field(src, 4, "API token / PAT", "confluence_token", os.environ.get("CONFLUENCE_TOKEN", ""), secret=True)
 
-    ttk.Label(src, text="Page tree depth").grid(row=4, column=0, sticky="w", padx=6, pady=(6, 2))
-    depth_label = ttk.Label(src, width=34)
-    depth_label.grid(row=4, column=2, sticky="w", padx=6)
+    ttk.Label(src, text="Page tree depth").grid(row=5, column=0, sticky="w", padx=6, pady=(6, 2))
+    depth_label = ttk.Label(src, width=40)
+    depth_label.grid(row=5, column=2, sticky="w", padx=6)
 
     def show_depth(_=None):
         d = int(depth.get())
+        below = "each top-level page" if mode.get() == "space" else "the entry page"
         depth_label.config(text="Full (all levels)" if d >= DEPTH_FULL
-                           else f"{d} level{'s' if d > 1 else ''} below the entry page")
+                           else f"{d} level{'s' if d > 1 else ''} below {below}")
 
     depth = tk.Scale(src, from_=1, to=DEPTH_FULL, orient="horizontal", resolution=1, showvalue=False,
                      command=show_depth)
     depth.set(saved.get("depth", DEPTH_FULL))
-    depth.grid(row=4, column=1, sticky="ew", padx=6, pady=(6, 2))
-    show_depth()
+    depth.grid(row=5, column=1, sticky="ew", padx=6, pady=(6, 2))
 
     # --- Ziel ---
     dst = ttk.LabelFrame(root, text="Target: SharePoint Online")
@@ -631,8 +776,26 @@ def gui():
     ttk.Checkbutton(flags, text="Test run only (local export, nothing written to SharePoint)",
                     variable=b["export_only"], command=toggle_target).pack(anchor="w")
     ttk.Checkbutton(flags, text="Create pages as drafts (do not publish)", variable=b["draft"]).pack(anchor="w")
+    b["include_blogposts"] = tk.BooleanVar(value=saved.get("include_blogposts", True))
+    blog_check = ttk.Checkbutton(flags, text="Include blog posts (entire space only)",
+                                 variable=b["include_blogposts"])
+    blog_check.pack(anchor="w")
     ttk.Checkbutton(flags, text="Re-create pages that were already migrated", variable=b["force"]).pack(anchor="w")
     toggle_target()
+
+    def switch_mode():
+        space_mode = mode.get() == "space"
+        src_label.config(text="Space (key or URL)" if space_mode else "Entry page (URL or ID)")
+        src_hint.config(text="e.g. TEAM, or any URL from the space" if space_mode
+                        else "URL of the page in the browser, or page ID")
+        blog_check.config(state="normal" if space_mode else "disabled")
+        show_depth()
+
+    ttk.Radiobutton(modes, text="Entire space", value="space", variable=mode,
+                    command=switch_mode).pack(side="left", padx=4)
+    ttk.Radiobutton(modes, text="Page tree from an entry page", value="tree", variable=mode,
+                    command=switch_mode).pack(side="left", padx=12)
+    switch_mode()
 
     # --- Start + Protokoll ---
     bar = ttk.Frame(root)
@@ -682,7 +845,7 @@ def gui():
 
     def start():
         val = {k: var.get().strip() for k, var in v.items()}
-        missing = [n for n, k in (("Confluence base URL", "confluence_url"), ("Entry page", "entry"),
+        missing = [n for n, k in (("Confluence base URL", "confluence_url"), (src_label.cget("text"), "entry"),
                                   ("API token / PAT", "confluence_token")) if not val[k]]
         if not b["export_only"].get():
             missing += [n for n, k in (("SharePoint site URL", "sharepoint_site"), ("Tenant", "tenant"),
@@ -692,7 +855,9 @@ def gui():
             return
         d = int(depth.get())
         ns = argparse.Namespace(
-            entry=val["entry"], confluence_url=val["confluence_url"],
+            space=val["entry"] if mode.get() == "space" else None,
+            entry=val["entry"] if mode.get() != "space" else None, confluence_url=val["confluence_url"],
+            include_blogposts=b["include_blogposts"].get(),
             confluence_user=val["confluence_user"] or None, confluence_token=val["confluence_token"],
             body_format=val["body_format"], max_depth=-1 if d >= DEPTH_FULL else d, out=val["out"] or "export",
             export_only=b["export_only"].get(), sharepoint_site=val["sharepoint_site"],
@@ -701,7 +866,7 @@ def gui():
             draft=b["draft"].get(), force=b["force"].get())
         # Einstellungen ohne Geheimnisse merken
         keep = {k: x for k, x in val.items() if k not in ("confluence_token", "graph_secret")}
-        keep.update({k: x.get() for k, x in b.items()}, depth=d)
+        keep.update({k: x.get() for k, x in b.items()}, depth=d, mode=mode.get())
         try:
             SETTINGS_FILE.write_text(json.dumps(keep, indent=2), encoding="utf-8")
         except OSError:
